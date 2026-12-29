@@ -7,5 +7,11 @@
         {{- block "main" . }}{{- end }}
         {{- partial "footer.html" . -}}
         {{- partial "scriptsBodyEnd.html" . -}}
+        {{ if .Store.Get "hasMermaid" }}
+            <script type="module">
+                import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.esm.min.mjs';
+                mermaid.initialize({ startOnLoad: true });
+            </script>
+        {{ end }}
     </body>
 </html>

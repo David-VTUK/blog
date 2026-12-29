@@ -1,0 +1,314 @@
+---
+title: "Home & Lab Network Refresh MikroTik Style Part 3 - Logging"
+date: 2026-12-18
+toc: true
+categories: 
+  - "homelab"
+---
+
+This is part of a 3 part series covering my home lab/networking refresh, previous sections are:
+
+* Part 1 - [Switching](https://virtualthoughts.co.uk/2026/09/01/home-lab-network-refresh-mikrotik-style-part-1-switching/)
+* Part 2 - [Routing](https://virtualthoughts.co.uk/2026/09/02/home-lab-network-refresh-mikrotik-style-part-2-routing/)
+
+## Overview Diagram
+
+```mermaid
+flowchart LR
+    subgraph Topology [" "]
+        direction TB
+        ONT("ISP ONT"):::infra
+        RB("RB5009"):::infra
+        AP1("Access Points"):::infra
+        WC1("Wireless Clients<br/>(PPSK)"):::client
+        CRS("CRS326-4C+20G+2Q+"):::infra
+        AP2("Access Points"):::infra
+        WC2("Wireless Clients<br/>(PPSK)"):::client
+        OTHER("Other Devices<br/>(VLAN N)"):::client
+
+        ONT ---|"eth1 ⟷ eth1"| RB
+        RB ---|"eth2<br/>Trunk Port"| AP1
+        AP1 --- WC1
+        RB ---|"sfp-sfpplus-1 ⟷ combo1<br/>Trunk Port"| CRS
+        CRS ---|"ethN<br/>Trunk Port"| AP2
+        AP2 --- WC2
+        CRS ---|"ethN"| OTHER
+    end
+
+    subgraph Legend ["Link Types"]
+        direction LR
+        L_F1[ ] ---|"Single Mode Fibre"| L_F2[ ]
+        L_G1[ ] ---|"1/2.5 GbE"| L_G2[ ]
+        L_W1[ ] ---|"Wireless"| L_W2[ ]
+    end
+
+    %% Invisible link keeps Topology on the left and Legend on the right
+    Topology ~~~ Legend
+
+    %% Styles
+    classDef infra fill:#f5c6c6,stroke:#d49a9a,stroke-width:1.5px,color:#111;
+    classDef client fill:#fae6b1,stroke:#d6be7c,stroke-width:1.5px,color:#111;
+    classDef hidden width:0px,height:0px,fill:transparent,stroke:transparent;
+    class L_F1,L_F2,L_G1,L_G2,L_W1,L_W2 hidden;
+    style Topology fill:transparent,stroke:transparent
+    style Legend fill:#cde2f5,stroke:#9bbce0,color:#111,rx:12,ry:12
+
+    %% Link Colors (indices 0-9; index 10 is the invisible ~~~ link)
+    linkStyle 0,1,4,6 stroke:#73a959,stroke-width:3px;
+    linkStyle 3 stroke:#f2d06b,stroke-width:3px;
+    linkStyle 2,5 stroke:#5b82b5,stroke-width:3px;
+    linkStyle 7 stroke:#f2d06b,stroke-width:3px;
+    linkStyle 8 stroke:#73a959,stroke-width:3px;
+    linkStyle 9 stroke:#5b82b5,stroke-width:3px;
+```
+## Objectives
+
+* Capture Logs from all Mikrotik Devices
+* Forward Logs to a central location (Loki)
+* Visualise logs in a Grafana
+* Configure alerting
+
+## High Level Diagram 
+
+For my environment, I'm going to collect standard syslog-formatted logs directly from the RouterOS devices, but they will be processed through to a OpenTelemetry collector before ultimately being stored in Loki. The added benefit of this logs can be filtered, enriched and processed further before being passed to a backend.
+
+```mermaid
+%%{init: {
+  'theme': 'dark',
+  'themeVariables': {
+    'lineColor': '#6b7785',
+    'edgeLabelBackground': '#1b1f23',
+    'primaryTextColor': '#e6edf3',
+    'tertiaryColor': '#1b1f23'
+  }
+}}%%
+flowchart LR
+    %% Network Sources
+    RB("RB5009"):::infra
+    CRS("CRS326-4C+20G+2Q+"):::infra
+    AP("Access Points"):::infra
+
+    %% Cilium API Gateway
+    APIGateway("Cilium API Gateway"):::pipeline
+
+    %% Logging Pipeline
+    OTEL("OpenTelemetry Collector<br/>(Filter, Process & Enrich)"):::pipeline
+    LOKI[("Loki")]:::storage
+    GRAFANA("Grafana"):::viz
+
+    %% Log Flow
+    RB -->|"Forward logs (syslog)"| APIGateway
+    CRS -->|"Forward logs (syslog)"| APIGateway
+    AP -->|"Forward logs (syslog)"| APIGateway
+    APIGateway -->|"Forward traffic"| OTEL
+    OTEL -->|"Processed logs (OTLP)"| LOKI
+    LOKI -->|"Visualised by"| GRAFANA
+
+    %% Styles (WinBox 4 Dark Palette)
+    classDef infra fill:#2b3137,stroke:#454d55,stroke-width:1.5px,color:#e6edf3;
+    classDef pipeline fill:#1a3146,stroke:#1ea1f2,stroke-width:2px,color:#ffffff;
+    classDef storage fill:#23282d,stroke:#3c5873,stroke-width:1.5px,color:#c9d1d9;
+    classDef viz fill:#1e2226,stroke:#1ea1f2,stroke-width:1.5px,color:#e6edf3;
+
+    linkStyle 0,1,2 stroke:#4b6580,stroke-width:2px;
+    linkStyle 3 stroke:#1ea1f2,stroke-width:2.5px;
+    linkStyle 4 stroke:#7a8694,stroke-width:2px;
+```
+
+## Capture Logs
+
+In RouterOS, logging configuration is split into two sections. The first of which are rules:
+
+{{< figure src="./images/logging-rules.png" alt="RouterOS Logging Rules" width="600px" >}}
+
+A `rule` accepts specific `topics`, which are a way of differentiating different logs by metadata for example:
+
+* Severity (`critical`, `error`, `warning` `info`", etc)
+* Subsystem (`ssh`, `tftp`, `upnp`, `vrrp`, etc)
+
+A `prefix` prepends a custom label (`key:value`) to the beginning of every log message.  
+An `action` defines where to send these logs to - be it to disk, memory or a remote location.  
+A `regex` pattern acts as a filter, adding additional granularity in which logs are selected to be processed.  
+
+Actions are configured separately, essentially deciding what to do with logs generated by a rule.
+
+{{< figure src="./images/logging-actions.png" alt="RouterOS Logging actions" width="600px" >}}
+
+## Forward Logs
+
+Two configs will be added to the RouterOS devices:
+
+1. Capture critical Alerts
+2. Send to OTEL collector
+
+First, lets define the `action` (a destination for logs)
+
+```bash
+/system logging action
+add name=remoteSyslog remote=10.200.200.1 remote-log-format=syslog remote-port=54526 src-address=172.25.99.1 target=remote
+```
+
+Followed by the `rule` (associate a subset of logs to an action):
+
+```bash
+/system logging
+add action=remoteSyslog topics=critical
+```
+
+We will (for now) only capture critical messages.
+
+In this example, `10.200.200.1` is the IP address of my cilium gateway, where there is a new `udp-gateway` listener:
+
+```yaml {hl_lines=["14-21"] }
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+  labels:
+    argocd.argoproj.io/instance: gateway-api-services
+  name: cilium-api-gateway
+  namespace: cilium
+spec:
+  gatewayClassName: cilium
+  listeners:
+......
+    - name: udp-gateway
+      protocol: UDP
+      port: 54526
+      allowedRoutes:
+        namespaces:
+          from: All
+        kinds:
+          - kind: UDPRoute
+```
+
+And the corresponding `UDPRoute` that directs the syslogs to the specific OTEL collector:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: UDPRoute
+metadata:
+  name: udproute-syslog
+  namespace: opentelemetry-operator
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io	
+      kind: Gateway
+      name: cilium-api-gateway
+      namespace: cilium
+      sectionName: udp-gateway
+  rules:
+    - backendRefs:
+      - name: syslog-collector-collector
+        port: 54526
+```
+
+And the corresponding OTEL collector config:
+
+```yaml
+apiVersion: opentelemetry.io/v1beta1
+kind: OpenTelemetryCollector
+metadata:
+  name: syslog-collector
+  namespace: opentelemetry-operator
+spec:
+  image: otel/opentelemetry-collector-contrib:0.167.0
+  ports:
+    - name: syslog-udp
+      port: 54526
+      targetPort: 54526
+      protocol: UDP
+  config:
+    receivers:
+      syslog:
+        udp:
+          listen_address: "0.0.0.0:54526"
+        protocol: rfc3164
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 75
+        spike_limit_percentage: 15
+      resource/routeros:
+        attributes:
+          - key: service.name
+            value: routeros-syslog
+            action: upsert
+    exporters:
+      debug:
+        verbosity: normal
+      otlp_http:
+        endpoint: http://loki-gateway.loki.svc.cluster.local:80/otlp
+        tls:
+          insecure: true
+
+    service:
+      pipelines:
+        logs:
+          receivers: [syslog]
+          processors: [memory_limiter, resource/routeros]
+          exporters: [debug, otlp_http]
+```
+We receive the syslog data in its native format, process it through the `memory_limiter` and `resource/routeros` processors, the latter appending a `service.name` field to the logs so tools like `Grafana` can differentiate them between other services and not bundle them under `unknown_service`.
+
+## Visualise Logs
+
+I currently use `kube-prometheus-stack` and a separate Loki instance, therefore it's straightforward to add a new data source:
+
+```yaml
+kube-prometheus-stack:
+  grafana:
+    additionalDataSources:
+      - name: Loki
+        type: loki
+        access: proxy
+        url: http://loki-gateway.loki.svc.cluster.local:80
+        isDefault: false
+        jsonData:
+          maxLines: 1000
+```
+
+![alt text](./images/loki-grafana.png)
+
+## Configure Alerting
+
+Alerting rules based on LogQL expressions can be contained inside a `configmap` which makes it ArgoCD friendly:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mktxp-log-rules
+  namespace: kube-prometheus-stack
+  labels:
+    loki_rule: "true"
+  annotations:
+    k8s-sidecar-target-directory: "/rules/fake"
+data:
+  mikrotik-routeros-security.yaml: |
+    groups:
+      - name: mikrotik-routeros-security.rules
+        rules:
+          - alert: RouterOSLoginFailure
+            expr: |
+              sum by (hostname, user, src_ip, via) (
+                count_over_time(
+                  {service_name="routeros-syslog"}
+                  |= "login failure"
+                  | regexp `login failure for user (?P<user>\S+) from (?P<src_ip>\S+) via (?P<via>\S+)`
+                  [5m]
+                )
+              ) > 0
+            for: 0m
+            labels:
+              severity: warning
+            annotations:
+              summary: "RouterOS login failure on {{ `{{ $labels.hostname }}` }}"
+              description: "User {{ `{{ $labels.user }}` }} failed to log in to {{ `{{ $labels.hostname }}` }} from {{ `{{ $labels.src_ip }}` }} via {{ `{{ $labels.via }}` }} ({{ `{{ $value }}` }} time(s) in the last 5m)."
+```
+
+I have a default receiver that sends emails. Therefore after triggering a critical level system event I get notified:
+
+![alt text](./images/alert.png)
