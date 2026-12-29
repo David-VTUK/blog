@@ -311,4 +311,4 @@ data:
 
 I have a default receiver that sends emails. Therefore after triggering a critical level system event I get notified:
 
-![alt text](./images/alert.png)
+{{< figure src="./images/alert.png" alt="alertmanager screenshot" width="600px" >}}
